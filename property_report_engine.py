@@ -944,22 +944,6 @@ def fetch_sales_history(postcode, house_number):
             if sales:
                 break
 
-        # Wider fallback: scan all <tr> where any cell contains the house number
-        if not sales:
-            for row in soup.find_all("tr"):
-                cells = row.find_all("td")
-                row_text = row.get_text(" ", strip=True).lower()
-                if (len(cells) >= 2 and
-                        re.search(rf'\b{re.escape(hn)}\b', row_text) and
-                        any(c for c in cells if "£" in c.get_text())):
-                    sales.append({
-                        "address": postcode,
-                        "date":    cells[0].get_text(strip=True),
-                        "price":   cells[1].get_text(strip=True),
-                        "type":    cells[2].get_text(strip=True) if len(cells) > 2 else "",
-                        "tenure":  cells[3].get_text(strip=True) if len(cells) > 3 else "",
-                    })
-
         return sales, url
     except Exception:
         return [], url
@@ -1303,6 +1287,12 @@ def fetch_schools_and_amenities(lat, lng):
     schools.sort(key=lambda x: x["dist"] or 99)
     for key in ("shops", "doctors", "pubs"):
         amenities[key].sort(key=lambda x: x["dist"] or 99)
+        seen_names, unique = set(), []
+        for a in amenities[key]:
+            if a["name"].lower() not in seen_names:
+                seen_names.add(a["name"].lower())
+                unique.append(a)
+        amenities[key] = unique
     return schools[:6], amenities, ok
 
 # ── PDF BUILDER ────────────────────────────────────────────────────────────────
@@ -1615,6 +1605,8 @@ def generate_report(address, postcode, output_path):
         lr = fetch_land_registry_sales(postcode, address)
         if lr:
             return lr, "HM Land Registry Price Paid Data", rm
+        if lr == []:     # Land Registry answered: no sales of this property since 1995
+            return [], "HM Land Registry Price Paid Data", rm
         if lr is None:   # Land Registry unreachable — try the property connector's copy
             cs = fetch_connector_sales(postcode, address)
             if cs:
