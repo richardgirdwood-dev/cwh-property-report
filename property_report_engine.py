@@ -12,6 +12,7 @@ import requests
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from bs4 import BeautifulSoup
+from xml.sax.saxutils import escape as _esc
 
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -214,6 +215,415 @@ def fetch_coal_mining_risk(lat, lng):
         except Exception:
             continue
     return None
+
+# ── Mine entries (Mining Remediation Authority open map tiles, OGL) ───────────
+# The MRA publishes mine entries openly only as cached map tiles; its queryable
+# feature services are locked to its own web maps. We read the "Mine Entry
+# Zone of Influence" tiles, which draw each entry's zone at its real size (a
+# dot c. 45 m across centred on the shaft or adit), rather than the "Mine
+# Entries" tiles, whose fixed-size cross symbols are c. 170 m wide at the
+# finest cached scale and would overstate how close an entry is. Pixels are
+# c. 9.5 m, so positions are good to roughly 10 m and are worded as approximate.
+# The MRA republishes these services each year with the year in the name
+# (Mine_Entry_Zone_of_Influence_2026), so the newest one is found at run time.
+MRA_TILES = "https://tiles-eu1.arcgis.com/Qn4lKcPDVHNivEyr/arcgis/rest/services"
+MRA_ZOI = "Mine_Entry_Zone_of_Influence"
+_MRA_SERVICE_CACHE = {}
+
+def _mra_tile_service(base_name):
+    if base_name in _MRA_SERVICE_CACHE:
+        return _MRA_SERVICE_CACHE[base_name]
+    year = datetime.now().year
+    for y in range(year + 1, year - 4, -1):
+        url = f"{MRA_TILES}/{base_name}_{y}/MapServer"
+        try:
+            info = requests.get(url, params={"f": "json"}, timeout=10, headers=HEADERS).json()
+        except Exception:
+            continue
+        if info.get("tileInfo"):
+            _MRA_SERVICE_CACHE[base_name] = (url, info)
+            return url, info
+    return None
+
+def fetch_mine_entries(lat, lng, radius_m=100):
+    """Recorded coal mine entries (shafts and adits) near the point, from the
+    MRA's mine entry zone-of-influence map. Returns
+      {"count", "nearest_m", "in_zone", "radius_m", "service"}
+    where in_zone means the point is on (or within c. 10 m of) a zone of
+    influence, or None if the MRA tiles could not be read."""
+    import io
+    from PIL import Image as PILImage
+    svc = _mra_tile_service(MRA_ZOI)
+    if not svc:
+        return None
+    url, info = svc
+    margin_m = 30                                  # catch dots centred just inside the radius
+    try:
+        ti = info["tileInfo"]
+        size = ti["rows"]
+        ox, oy = ti["origin"]["x"], ti["origin"]["y"]
+        cached = [l for l in ti["lods"] if l["scale"] >= (info.get("maxScale") or 0) - 1]
+        lod = cached[-1]                           # finest level that is actually cached
+        res = lod["resolution"]
+        E, N = _wgs84_to_osgb(lat, lng)
+        px, py = (E - ox) / res, (oy - N) / res
+        reach = (radius_m + margin_m) / res
+        tiles, hits = {}, set()
+        for y in range(math.floor(py - reach), math.ceil(py + reach) + 1):
+            for x in range(math.floor(px - reach), math.ceil(px + reach) + 1):
+                if math.hypot(x + 0.5 - px, y + 0.5 - py) > reach:
+                    continue
+                tx, ty = x // size, y // size
+                if (ty, tx) not in tiles:
+                    r = requests.get(f"{url}/tile/{lod['level']}/{ty}/{tx}", timeout=15, headers=HEADERS)
+                    if r.status_code == 404:       # no mine entries anywhere in this tile
+                        tiles[(ty, tx)] = None
+                    elif r.ok and r.content[:4] == b"\x89PNG":
+                        tiles[(ty, tx)] = PILImage.open(io.BytesIO(r.content)).convert("RGBA")
+                    else:
+                        return None
+                img = tiles[(ty, tx)]
+                if img is not None and img.getpixel((x - tx * size, y - ty * size))[3] > 40:
+                    hits.add((x, y))
+    except Exception:
+        return None
+
+    # Group touching pixels into dots; zones close together merge into one blob
+    clusters, seen = [], set()
+    for start in hits:
+        if start in seen:
+            continue
+        stack, members = [start], []
+        seen.add(start)
+        while stack:
+            cx, cy = stack.pop()
+            members.append((cx, cy))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    nb = (cx + dx, cy + dy)
+                    if nb in hits and nb not in seen:
+                        seen.add(nb)
+                        stack.append(nb)
+        clusters.append(members)
+    singles = sorted(len(m) for m in clusters if 8 <= len(m) <= 40)
+    dot_area = singles[len(singles) // 2] if singles else 22   # typical single zone, in pixels
+    dot_r = math.sqrt(dot_area / math.pi)
+
+    count, nearest = 0, None
+    for members in clusters:
+        mx = sum(p[0] for p in members) / len(members) + 0.5
+        my = sum(p[1] for p in members) / len(members) + 0.5
+        centre_d = math.hypot(mx - px, my - py) * res
+        edge_d = min(math.hypot(p[0] + 0.5 - px, p[1] + 0.5 - py) for p in members) * res
+        n_est = max(1, round(len(members) / dot_area))
+        if n_est == 1:
+            if centre_d <= radius_m:
+                count += 1
+                nearest = centre_d if nearest is None else min(nearest, centre_d)
+        elif edge_d + dot_r * res <= radius_m:
+            # a merged group: count it, distance to its nearest entry is roughly edge + one zone radius
+            count += n_est
+            d = edge_d + dot_r * res
+            nearest = d if nearest is None else min(nearest, d)
+    cx, cy = math.floor(px), math.floor(py)
+    in_zone = any((cx + dx, cy + dy) in hits for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)))
+    return {"count": count, "nearest_m": round(nearest) if nearest is not None else None,
+            "in_zone": in_zone, "radius_m": radius_m, "service": url.rsplit("/", 2)[-2]}
+
+# ── Flood risk (Environment Agency open data, OGL) ────────────────────────────
+# The EA's "check long term flood risk" web page sits behind a CAPTCHA, but
+# the datasets behind it are published under the Open Government Licence as
+# WMS services, which we point-query with GetFeatureInfo. Unversioned layer
+# names are used on purpose: the EA also publishes dated copies
+# (e.g. rofrs_4band_15_12_2026) whose names change with every release.
+EA_WMS = "https://environment.data.gov.uk/spatialdata/{svc}/wms"
+EA_FLOOD_LAYERS = (
+    ("rivers_sea",    "nafra2-risk-of-flooding-from-rivers-and-sea", "rofrs_4band"),
+    ("surface_water", "nafra2-risk-of-flooding-from-surface-water",  "rofsw"),
+    ("flood_zone",    "flood-map-for-planning-flood-zones",          "Flood_Zones_2_3_Rivers_and_Sea"),
+    ("reservoir_dry", "reservoir-flood-extents-dry-day",             "Reservoir_Flood_Extents_Dry_Day"),
+    ("reservoir_wet", "reservoir-flood-extents-wet-day",             "Reservoir_Flood_Extents_Wet_Day"),
+    ("recorded",      "recorded-flood-outlines",                     "Recorded_Flood_Outlines"),
+)
+EA_GAP_SECONDS = 1.5     # the EA answers 429 "too many requests" to rapid bursts
+FLOOD_BAND_ORDER = ("high", "medium", "low", "very low")
+
+def _to_web_mercator(lat, lng):
+    x = lng * 20037508.34 / 180
+    y = math.log(math.tan((90 + lat) * math.pi / 360)) / (math.pi / 180) * 20037508.34 / 180
+    return x, y
+
+def _ea_feature_info(svc, layer, lat, lng, attempts=4):
+    """Attributes of every feature at the point: [] if there are none, None if
+    the lookup failed (so a failure is never reported as 'no risk')."""
+    x, y = _to_web_mercator(lat, lng)
+    d = 10
+    params = {
+        "SERVICE": "WMS", "VERSION": "1.3.0", "REQUEST": "GetFeatureInfo",
+        "LAYERS": layer, "QUERY_LAYERS": layer, "STYLES": "",
+        "CRS": "EPSG:3857", "BBOX": f"{x - d:.2f},{y - d:.2f},{x + d:.2f},{y + d:.2f}",
+        "WIDTH": "21", "HEIGHT": "21", "I": "10", "J": "10",
+        "INFO_FORMAT": "application/json", "FEATURE_COUNT": "25",
+    }
+    for attempt in range(attempts):
+        try:
+            r = requests.get(EA_WMS.format(svc=svc), params=params, timeout=20, headers=HEADERS)
+            if r.status_code == 429:
+                time.sleep(5 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            return [f.get("properties") or {} for f in r.json().get("features", [])]
+        except Exception:
+            if attempt < attempts - 1:
+                time.sleep(2)
+    return None
+
+def fetch_flood_risk(lat, lng):
+    """All EA flood datasets at the point. Each value is None if that lookup failed.
+      rivers_sea / surface_water : 'high' | 'medium' | 'low' | 'very low'
+      flood_zone                 : '1' | '2' | '3'   (planning flood zones, ignoring defences)
+      reservoir_dry / _wet       : list of reservoir names whose failure could flood the point
+      recorded                   : list of {name, start, cause, source}, newest first
+    """
+    raw = {}
+    for i, (key, svc, layer) in enumerate(EA_FLOOD_LAYERS):
+        if i:
+            time.sleep(EA_GAP_SECONDS)
+        raw[key] = _ea_feature_info(svc, layer, lat, lng)
+
+    def band(feats):
+        if feats is None:
+            return None
+        if not feats:
+            return "very low"                # outside every modelled extent
+        found = {str(f.get("risk_band", "")).strip().lower() for f in feats}
+        for b in FLOOD_BAND_ORDER:
+            if b in found:
+                return b
+        return None                          # unrecognised attributes: treat as a failed lookup
+
+    out = {"rivers_sea": band(raw["rivers_sea"]), "surface_water": band(raw["surface_water"])}
+
+    fz = raw["flood_zone"]
+    if fz is None:
+        out["flood_zone"] = None
+    else:
+        zones = {str(f.get("flood_zone", "")).upper() for f in fz}
+        out["flood_zone"] = "3" if "FZ3" in zones else "2" if "FZ2" in zones else "1"
+
+    for key in ("reservoir_dry", "reservoir_wet"):
+        feats = raw[key]
+        out[key] = None if feats is None else sorted(
+            {(f.get("reservoir") or "").strip() for f in feats if f.get("reservoir")})
+
+    rec = raw["recorded"]
+    if rec is None:
+        out["recorded"] = None
+    else:
+        events = {}
+        for f in rec:
+            # outlines the EA itself rejected from its Historic Flood Map are left out
+            if "rejected" in str(f.get("hfm_status", "")).lower():
+                continue
+            name = (f.get("name") or "Unnamed flood event").strip()
+            start = str(f.get("start_date") or "")[:10]
+            if name not in events or start > events[name]["start"]:
+                events[name] = {"name": name, "start": start,
+                                "cause": f.get("flood_caus") or "", "source": f.get("flood_src") or ""}
+        out["recorded"] = sorted(events.values(), key=lambda e: e["start"], reverse=True)
+    return out
+
+# ── Article 4 directions and tree preservation orders (Planning Data, OGL) ────
+PLANNING_DATA = "https://www.planning.data.gov.uk/entity.json"
+
+def _planning_entities(dataset, lat=None, lng=None, wkt=None, limit=20):
+    params = {"dataset": dataset, "limit": limit}
+    if wkt:
+        params.update({"geometry": wkt, "geometry_relation": "intersects"})
+    else:
+        params.update({"longitude": f"{lng:.6f}", "latitude": f"{lat:.6f}"})
+    r = requests.get(PLANNING_DATA, params=params, timeout=15, headers=HEADERS)
+    r.raise_for_status()
+    return [e for e in r.json().get("entities", []) if not e.get("end-date")]
+
+def _box_wkt(lat, lng, half_m):
+    dlat = half_m / 111320
+    dlng = half_m / (111320 * math.cos(math.radians(lat)))
+    w, e, s, n = lng - dlng, lng + dlng, lat - dlat, lat + dlat
+    return f"POLYGON(({w:.6f} {s:.6f},{e:.6f} {s:.6f},{e:.6f} {n:.6f},{w:.6f} {n:.6f},{w:.6f} {s:.6f}))"
+
+def fetch_article4(lat, lng):
+    """Article 4 direction areas covering the point: list of {name, start}, or None on failure."""
+    try:
+        ents = _planning_entities("article-4-direction-area", lat, lng)
+    except Exception:
+        return None
+    seen, out = set(), []
+    for e in ents:
+        name = (e.get("name") or "Article 4 direction").strip()
+        if name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        out.append({"name": name, "start": e.get("start-date") or ""})
+    return out
+
+def fetch_tree_preservation(lat, lng, radius_m=50):
+    """TPO areas covering the point and individually protected trees within radius_m.
+    Returns {"zones": [...], "trees": [...]}, or None on failure."""
+    try:
+        zones = _planning_entities("tree-preservation-zone", lat, lng)
+        trees = _planning_entities("tree", wkt=_box_wkt(lat, lng, radius_m), limit=50)
+    except Exception:
+        return None
+    def label(e):
+        return (e.get("tree-preservation-order") or e.get("name") or e.get("reference") or "TPO").strip()
+    return {"zones": sorted({label(e) for e in zones}),
+            "trees": sorted({label(e) for e in trees}),
+            "tree_count": len(trees)}
+
+# ── Planning applications (PlanIt aggregator) ─────────────────────────────────
+# PlanIt's FAQ: data may be used for anything, no attribution needed; keep to
+# about one /api/applics request a minute and put a contact address in the
+# User-Agent. One request per report keeps well inside that.
+PLANIT_API = "https://www.planit.org.uk/api/applics/json"
+PLANIT_CONTACT = os.environ.get("PLANIT_CONTACT", "survey@cwhsurveyors.co.uk")
+_STREET_ABBR = {"STREET": "ST", "ROAD": "RD", "AVENUE": "AVE", "LANE": "LN", "CLOSE": "CL",
+                "DRIVE": "DR", "CRESCENT": "CRES", "PLACE": "PL", "COURT": "CT", "GARDENS": "GDNS",
+                "TERRACE": "TER", "SQUARE": "SQ", "GROVE": "GR"}
+
+def _addr_key(text):
+    words = _norm_words(text).split()
+    return " " + " ".join(_STREET_ABBR.get(w, w) for w in words) + " "
+
+def _subject_address_key(address):
+    """'197 High Street, Cottenham' -> ' 197 HIGH ST '; keeps 'Flat 2, 10 Mill Road' together."""
+    parts = [p.strip() for p in address.split(",") if p.strip()]
+    if not parts:
+        return ""
+    first = parts[0]
+    if re.match(r"^(flat|apartment|unit|apt)\b", first, re.I) and len(parts) > 1:
+        first = f"{first} {parts[1]}"
+    key = _addr_key(first)
+    return key if len(key.split()) >= 2 else ""
+
+PLANIT_FIELDS = "uid,address,description,app_state,start_date,distance,url,decision:other_fields->decision"
+
+def fetch_planning_history(lat, lng, address, search_km=0.25, nearby_km=0.1):
+    """Planning applications around the point. Those whose address matches the
+    subject property are looked for within search_km (a postcode centre can be
+    well over 100 m from the house on a long rural frontage); other applications
+    are listed only if within nearby_km.
+    Returns {"subject": [...], "nearby": [...], "nearby_total": n}, or None on failure."""
+    params = {"lat": f"{lat:.6f}", "lng": f"{lng:.6f}", "krad": search_km, "pg_sz": 500,
+              "sort": "distance", "compress": "on", "select": PLANIT_FIELDS}
+    headers = {"User-Agent": f"CWH-Property-Report/1.0 (+{PLANIT_CONTACT})"}
+    try:
+        r = requests.get(PLANIT_API, params=params, timeout=30, headers=headers)
+        r.raise_for_status()
+        records = r.json().get("records", [])
+    except Exception:
+        return None
+    key = _subject_address_key(address)
+    subject, nearby, seen = [], [], set()
+    for rec in records:
+        ref = rec.get("uid") or ""
+        if ref and ref in seen:             # PlanIt sometimes holds the same application twice
+            continue
+        seen.add(ref)
+        item = {
+            "date":        str(rec.get("start_date") or "")[:10],
+            "ref":         ref,
+            "url":         rec.get("url") or "",
+            "address":     (rec.get("address") or "").strip(),
+            "description": re.sub(r"\s+", " ", rec.get("description") or "").strip(),
+            "decision":    (rec.get("decision") or rec.get("app_state") or "").strip(),
+            "distance_m":  round((rec.get("distance") or 0) * 1000),
+        }
+        if key and key in _addr_key(item["address"]):
+            subject.append(item)
+        elif item["distance_m"] <= nearby_km * 1000:
+            nearby.append(item)
+    subject.sort(key=lambda a: a["date"], reverse=True)
+    nearby.sort(key=lambda a: a["date"], reverse=True)
+    return {"subject": subject, "nearby": nearby, "nearby_total": len(nearby),
+            "search_m": round(search_km * 1000), "nearby_m": round(nearby_km * 1000)}
+
+# ── Formal searches triggered by the desk data ────────────────────────────────
+def _first_upper(text):
+    return text[:1].upper() + text[1:]
+
+def assess_formal_searches(coal_risk, mine_entries, flood, conservation_area, listed_building,
+                           article4, tpo):
+    """Which formal searches/enquiries the desk data points to, for the Section H
+    legal-adviser enquiries. Returns a list of (search, status, reason) where
+    status is 'RECOMMENDED', 'CONFIRM' or 'NOT TRIGGERED'."""
+    rows = []
+
+    # CON29M — coal mining
+    why = []
+    if coal_risk == "high":
+        why.append("within a Coal Mining Development High Risk Area")
+    elif coal_risk == "low":
+        why.append("within the coalfield (Development Low Risk Area)")
+    if mine_entries and mine_entries.get("in_zone"):
+        why.append("the postcode centre falls on a mine entry zone of influence")
+    if mine_entries and mine_entries.get("count"):
+        n = mine_entries["count"]
+        why.append(f"{n} recorded mine entr{'y' if n == 1 else 'ies'} within c. {mine_entries['radius_m']} m")
+    if why:
+        rows.append(("CON29M Coal Mining Report", "RECOMMENDED", _first_upper("; ".join(why)) + "."))
+    elif mine_entries is None and coal_risk is None:
+        rows.append(("CON29M Coal Mining Report", "CONFIRM",
+                     "Mine entry lookup unavailable — legal advisers to confirm whether a coal search is needed."))
+    else:
+        rows.append(("CON29M Coal Mining Report", "NOT TRIGGERED", "Outside the recorded coalfield."))
+
+    # EA Product 4 — detailed rivers & sea flood data for the site
+    flood = flood or {}
+    why = []
+    if flood.get("flood_zone") in ("2", "3"):
+        why.append(f"Flood Zone {flood['flood_zone']}")
+    if flood.get("rivers_sea") in ("high", "medium"):
+        why.append(f"{flood['rivers_sea']} risk from rivers and the sea")
+    if flood.get("recorded"):
+        why.append("within a recorded flood outline")
+    if why:
+        rows.append(("EA Product 4 (detailed flood risk data)", "RECOMMENDED",
+                     _first_upper("; ".join(why)) + ". Gives modelled flood levels and defence details for the site."))
+    elif any(flood.get(k) is None for k in ("flood_zone", "rivers_sea", "recorded")):
+        rows.append(("EA Product 4 (detailed flood risk data)", "CONFIRM",
+                     "Part of the flood lookup failed — check the EA long-term flood risk service."))
+    else:
+        rows.append(("EA Product 4 (detailed flood risk data)", "NOT TRIGGERED",
+                     "Flood Zone 1, low or very low rivers and sea risk, no recorded flooding."))
+    if flood.get("surface_water") in ("high", "medium"):
+        rows.append(("Surface water / insurance enquiry", "RECOMMENDED",
+                     f"{_first_upper(flood['surface_water'])} surface water risk — buildings insurance terms and any "
+                     "flood history should be confirmed (Product 4 does not cover surface water)."))
+    if flood.get("reservoir_dry") or flood.get("reservoir_wet"):
+        rows.append(("Reservoir flood extent", "CONFIRM",
+                     "Within a reservoir flood extent (worst-case dam failure). Usually noted rather than "
+                     "investigated; check insurance."))
+
+    # LLC1 / CON29 — local authority search
+    items = []
+    if conservation_area:
+        items.append(f"conservation area ({conservation_area})")
+    if listed_building:
+        items.append(f"Grade {listed_building.get('grade', '')} listing")
+    if article4:
+        items.append("Article 4 direction(s): " + ", ".join(a["name"] for a in article4))
+    if tpo and (tpo.get("zones") or tpo.get("trees")):
+        items.append("tree preservation order(s)")
+    if article4 is None or tpo is None:
+        items.append("Article 4 and TPO status (the desk lookup was unavailable)")
+    if items:
+        rows.append(("LLC1 / CON29 local search", "CONFIRM",
+                     "Ensure the local search confirms: " + "; ".join(items) + "."))
+    else:
+        rows.append(("LLC1 / CON29 local search", "STANDARD",
+                     "No designations found in the desk data — standard local search."))
+    return rows
 
 def fetch_epc(postcode, house_number):
     """Finds the EPC certificate matching house_number at postcode. Returns dict of EPC data."""
@@ -534,22 +944,6 @@ def fetch_sales_history(postcode, house_number):
             if sales:
                 break
 
-        # Wider fallback: scan all <tr> where any cell contains the house number
-        if not sales:
-            for row in soup.find_all("tr"):
-                cells = row.find_all("td")
-                row_text = row.get_text(" ", strip=True).lower()
-                if (len(cells) >= 2 and
-                        re.search(rf'\b{re.escape(hn)}\b', row_text) and
-                        any(c for c in cells if "£" in c.get_text())):
-                    sales.append({
-                        "address": postcode,
-                        "date":    cells[0].get_text(strip=True),
-                        "price":   cells[1].get_text(strip=True),
-                        "type":    cells[2].get_text(strip=True) if len(cells) > 2 else "",
-                        "tenure":  cells[3].get_text(strip=True) if len(cells) > 3 else "",
-                    })
-
         return sales, url
     except Exception:
         return [], url
@@ -637,34 +1031,58 @@ def fetch_rail_stations(lat, lng):
         return []
 
 def _wgs84_to_osgb(lat, lon):
-    """Approximate WGS84 -> OSGB36 easting/northing (accurate to ~1 m for England)."""
-    a, b = 6378137.0, 6356752.3142
+    """WGS84 lat/lon -> OS National Grid easting/northing (OSGB36).
+    Uses the OS 7-parameter Helmert datum shift (accurate to c. 5 m). The
+    earlier version projected WGS84 directly onto the grid without the datum
+    shift, which put every point c. 120 m out (about 100 m west, 75 m north)."""
+    # WGS84 geodetic -> cartesian (GRS80 ellipsoid)
+    a1, b1 = 6378137.000, 6356752.3141
+    la, lo = math.radians(lat), math.radians(lon)
+    e2 = 1 - (b1 * b1) / (a1 * a1)
+    nu = a1 / math.sqrt(1 - e2 * math.sin(la) ** 2)
+    x = nu * math.cos(la) * math.cos(lo)
+    y = nu * math.cos(la) * math.sin(lo)
+    z = (1 - e2) * nu * math.sin(la)
+    # Helmert transform WGS84 -> OSGB36
+    tx, ty, tz, s = -446.448, 125.157, -542.060, 20.4894e-6
+    rx, ry, rz = (math.radians(v / 3600) for v in (-0.1502, -0.2470, -0.8421))
+    x, y, z = (tx + (1 + s) * x - rz * y + ry * z,
+               ty + rz * x + (1 + s) * y - rx * z,
+               tz - ry * x + rx * y + (1 + s) * z)
+    # cartesian -> geodetic on the Airy 1830 ellipsoid
+    a, b = 6377563.396, 6356256.909
+    e2 = 1 - (b * b) / (a * a)
+    p = math.hypot(x, y)
+    phi = math.atan2(z, p * (1 - e2))
+    for _ in range(10):
+        nu = a / math.sqrt(1 - e2 * math.sin(phi) ** 2)
+        phi = math.atan2(z + e2 * nu * math.sin(phi), p)
+    lam = math.atan2(y, x)
+    # Transverse Mercator projection (National Grid)
     F0 = 0.9996012717
     lat0, lon0 = math.radians(49), math.radians(-2)
     N0, E0 = -100000, 400000
-    e2 = 1 - (b / a) ** 2
     n = (a - b) / (a + b)
-    la = math.radians(lat); lo = math.radians(lon)
-    sinla = math.sin(la); cosla = math.cos(la)
-    nu  = a * F0 / math.sqrt(1 - e2 * sinla ** 2)
-    rho = a * F0 * (1 - e2) / (1 - e2 * sinla ** 2) ** 1.5
+    sinp, cosp, tanp = math.sin(phi), math.cos(phi), math.tan(phi)
+    nu  = a * F0 / math.sqrt(1 - e2 * sinp ** 2)
+    rho = a * F0 * (1 - e2) / (1 - e2 * sinp ** 2) ** 1.5
     eta2 = nu / rho - 1
     M = b * F0 * (
-        ((1 + n + 5/4*n**2 + 5/4*n**3) * (la - lat0))
-        - ((3*n + 3*n**2 + 21/8*n**3) * math.sin(la - lat0) * math.cos(la + lat0))
-        + ((15/8*n**2 + 15/8*n**3) * math.sin(2*(la - lat0)) * math.cos(2*(la + lat0)))
-        - (35/24*n**3 * math.sin(3*(la - lat0)) * math.cos(3*(la + lat0)))
+        ((1 + n + 5/4*n**2 + 5/4*n**3) * (phi - lat0))
+        - ((3*n + 3*n**2 + 21/8*n**3) * math.sin(phi - lat0) * math.cos(phi + lat0))
+        + ((15/8*n**2 + 15/8*n**3) * math.sin(2*(phi - lat0)) * math.cos(2*(phi + lat0)))
+        - (35/24*n**3 * math.sin(3*(phi - lat0)) * math.cos(3*(phi + lat0)))
     )
     I    = M + N0
-    II   = nu / 2 * sinla * cosla
-    III  = nu / 24 * sinla * cosla ** 3 * (5 - math.tan(la) ** 2 + 9 * eta2)
-    IIIA = nu / 720 * sinla * cosla ** 5 * (61 - 58 * math.tan(la) ** 2 + math.tan(la) ** 4)
-    IV   = nu * cosla
-    V    = nu / 6 * cosla ** 3 * (nu / rho - math.tan(la) ** 2)
-    VI   = nu / 120 * cosla ** 5 * (5 - 18*math.tan(la)**2 + math.tan(la)**4 + 14*eta2 - 58*math.tan(la)**2*eta2)
-    dlon = lo - lon0
-    N = I  + II  * dlon ** 2 + III  * dlon ** 4 + IIIA * dlon ** 6
-    E = E0 + IV  * dlon      + V    * dlon ** 3  + VI   * dlon ** 5
+    II   = nu / 2 * sinp * cosp
+    III  = nu / 24 * sinp * cosp ** 3 * (5 - tanp ** 2 + 9 * eta2)
+    IIIA = nu / 720 * sinp * cosp ** 5 * (61 - 58 * tanp ** 2 + tanp ** 4)
+    IV   = nu * cosp
+    V    = nu / 6 * cosp ** 3 * (nu / rho - tanp ** 2)
+    VI   = nu / 120 * cosp ** 5 * (5 - 18*tanp**2 + tanp**4 + 14*eta2 - 58*tanp**2*eta2)
+    dlon = lam - lon0
+    N = I  + II * dlon ** 2 + III * dlon ** 4 + IIIA * dlon ** 6
+    E = E0 + IV * dlon      + V   * dlon ** 3 + VI   * dlon ** 5
     return E, N
 
 def fetch_soil(lat, lng):
@@ -869,6 +1287,12 @@ def fetch_schools_and_amenities(lat, lng):
     schools.sort(key=lambda x: x["dist"] or 99)
     for key in ("shops", "doctors", "pubs"):
         amenities[key].sort(key=lambda x: x["dist"] or 99)
+        seen_names, unique = set(), []
+        for a in amenities[key]:
+            if a["name"].lower() not in seen_names:
+                seen_names.add(a["name"].lower())
+                unique.append(a)
+        amenities[key] = unique
     return schools[:6], amenities, ok
 
 # ── PDF BUILDER ────────────────────────────────────────────────────────────────
@@ -974,11 +1398,14 @@ def _section(story, icon, title, rows, note=None, col_widths=None):
     story.append(KeepTogether(block))
     story.append(Spacer(1, 5*mm))
 
-def _part(story, num, title):
+def _part(story, num, title, need=60*mm):
     """Numbered part divider (e.g. '02  FACILITIES & TRANSPORT'). Starts a new
-    page if there isn't room for the divider plus a reasonable first section,
-    so it never sits alone at the foot of a page."""
-    story.append(CondPageBreak(60*mm))
+    page if there isn't room for the divider plus its first section (need), so
+    it never sits alone at the foot of a page."""
+    story.append(CondPageBreak(need))
+    story.extend(_part_flowables(num, title))
+
+def _part_flowables(num, title):
     p = Paragraph(f'<font color="#2D6EAA">{num:02d}</font>&nbsp;&nbsp;&nbsp;{title.upper()}',
                   S("PART", fontSize=9.5, textColor=NAVY, fontName="Helvetica-Bold", leading=12))
     t = Table([[p]], colWidths=[W])
@@ -988,8 +1415,7 @@ def _part(story, num, title):
         ("BOTTOMPADDING", (0,0),(-1,-1), 1.6*mm),
         ("LINEBELOW",     (0,0),(-1,-1), 1.4, NAVY),
     ]))
-    story.append(t)
-    story.append(Spacer(1, 3.5*mm))
+    return [t, Spacer(1, 3.5*mm)]
 
 def _tile(label, value, color, sub="", width=43*mm):
     """'At a glance' summary tile with a coloured top edge."""
@@ -1179,6 +1605,8 @@ def generate_report(address, postcode, output_path):
         lr = fetch_land_registry_sales(postcode, address)
         if lr:
             return lr, "HM Land Registry Price Paid Data", rm
+        if lr == []:     # Land Registry answered: no sales of this property since 1995
+            return [], "HM Land Registry Price Paid Data", rm
         if lr is None:   # Land Registry unreachable — try the property connector's copy
             cs = fetch_connector_sales(postcode, address)
             if cs:
@@ -1186,7 +1614,12 @@ def generate_report(address, postcode, output_path):
         rm_sales, rm = fetch_sales_history(postcode, house_number)
         return rm_sales, ("Rightmove" if rm_sales else "HM Land Registry Price Paid Data"), rm
 
-    with ThreadPoolExecutor(max_workers=10) as ex:
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        f_flood  = ex.submit(fetch_flood_risk, lat, lng)
+        f_mine   = ex.submit(fetch_mine_entries, lat, lng)
+        f_a4     = ex.submit(fetch_article4, lat, lng)
+        f_tpo    = ex.submit(fetch_tree_preservation, lat, lng)
+        f_plan   = ex.submit(fetch_planning_history, lat, lng, address)
         f_ca     = ex.submit(fetch_conservation_area, lat, lng)
         f_lb     = ex.submit(fetch_listed_building, lat, lng, house_number)
         f_coal   = ex.submit(fetch_coal_mining_risk, lat, lng)
@@ -1209,8 +1642,15 @@ def generate_report(address, postcode, output_path):
         geology           = f_geo.result()
         schools, amenities, amenities_ok = f_fac.result()
         radon_desc, (radon_hex, radon_badge) = f_radon.result()
+        flood             = f_flood.result()
+        mine_entries      = f_mine.result()
+        article4          = f_a4.result()
+        tpo               = f_tpo.result()
+        planning          = f_plan.result()
 
     clay_verdict, clay_reason = assess_clay_soil(geology, soil_texture)
+    formal_searches = assess_formal_searches(coal_risk, mine_entries, flood, conservation_area,
+                                             listed_building, article4, tpo)
     # Local market needs the property type (from the sale record or EPC), so it runs second
     type_code = _ppd_type_code(epc.get("prop_type") if epc else None, sales)
     market    = fetch_local_market(postcode, type_code)
@@ -1309,8 +1749,30 @@ def generate_report(address, postcode, output_path):
     else:
         t_lb = ("Listed Building", "Not listed", OK_GREEN, "Historic England")
     t_coal = {"high": ("Coal Mining", "High risk", RED, "CON29M recommended"),
-              "low":  ("Coal Mining", "Low risk", AMBER, "Development low risk area")}.get(
-              coal_risk, ("Coal Mining", "Not in risk area", OK_GREEN, "Mining Remediation Authority"))
+              "low":  ("Coal Mining", "Coalfield", AMBER, "CON29M recommended")}.get(
+              coal_risk, ("Coal Mining", "Not in coalfield", OK_GREEN, "Mining Remediation Authority"))
+    if mine_entries and (mine_entries.get("count") or mine_entries.get("in_zone")):
+        n = mine_entries["count"]
+        t_coal = ("Coal Mining", t_coal[1] if coal_risk else "Mine entry", RED,
+                  f"{n} mine entr{'y' if n == 1 else 'ies'} within {mine_entries['radius_m']} m" if n
+                  else "Mine entry zone of influence")
+    # Flood: the worse of rivers & sea and surface water
+    FLOOD_STYLE = {"high": ("High", RED), "medium": ("Medium", AMBER),
+                   "low": ("Low", colors.HexColor("#689F38")), "very low": ("Very low", OK_GREEN)}
+    flood = flood or {}
+    worst = None
+    for src_key, src_label in (("rivers_sea", "Rivers & sea"), ("surface_water", "Surface water")):
+        b = flood.get(src_key)
+        if b in FLOOD_BAND_ORDER and (worst is None or FLOOD_BAND_ORDER.index(b) < FLOOD_BAND_ORDER.index(worst[0])):
+            worst = (b, src_label)
+    if worst:
+        fz = flood.get("flood_zone")
+        sub = worst[1] + (f"  ·  Flood Zone {fz}" if fz else "")
+        if flood.get("rivers_sea") is None or flood.get("surface_water") is None:
+            sub = "Partial data — check EA service"
+        t_flood = ("Flood Risk", FLOOD_STYLE[worst[0]][0], FLOOD_STYLE[worst[0]][1], sub)
+    else:
+        t_flood = ("Flood Risk", "Check required", AMBER, "EA data unavailable")
     t_clay = {"YES": ("Clay Soils", "Clay indicated", RED, "See ground conditions"),
               "NO":  ("Clay Soils", "Not indicated", OK_GREEN, "See ground conditions")}.get(
               clay_verdict, ("Clay Soils", "Unknown", NEUTRAL, "No data at this location"))
@@ -1320,7 +1782,7 @@ def generate_report(address, postcode, output_path):
         t_sale = ("Last Sale", "No record", NEUTRAL, "HM Land Registry")
     tiles = [
         t_epc,
-        ("Flood Risk", "Check required", AMBER, "EA long-term flood service"),
+        t_flood,
         ("Radon", radon_badge.title(), colors.HexColor(radon_hex), "UKHSA indicative"),
         t_clay,
         t_ca, t_lb, t_coal, t_sale,
@@ -1460,42 +1922,201 @@ def generate_report(address, postcode, output_path):
         lb_note = "Confirm with Historic England if listing status is critical to the survey."
     _section(story, "", "Listed Building Status  (Historic England)", lb_rows, note=lb_note)
 
-    _section(story, "", "Planning History  (Local Planning Authority)", [
-        ("Planning Authority", la_name, "", None),
-        ("Planning Portal",    link("www.gov.uk/search-register-planning-decisions"), "", None),
-    ])
+    # Article 4 directions and tree preservation orders
+    def _d(iso, fmt="%d %b %Y"):
+        try:
+            return datetime.strptime(iso[:10], "%Y-%m-%d").strftime(fmt).lstrip("0")
+        except Exception:
+            return iso or ""
+    des_rows = []
+    if article4 is None:
+        des_rows.append(("Article 4", "Lookup unavailable — check with the LPA", "CHECK", AMBER))
+    elif article4:
+        names = "; ".join(_esc(a["name"]) + (f" (from {_d(a['start'])})" if a.get("start") else "")
+                          for a in article4)
+        des_rows.append(("Article 4", f"Within an Article 4 direction area: {names}", "ARTICLE 4", PURPLE))
+    else:
+        des_rows.append(("Article 4", "No Article 4 direction recorded at this location (indicative)", "NONE", OK_GREEN))
+    if tpo is None:
+        des_rows.append(("Tree Preservation", "Lookup unavailable — check with the LPA", "CHECK", AMBER))
+    elif tpo["zones"] or tpo["trees"]:
+        bits = []
+        if tpo["zones"]:
+            bits.append("Within a TPO area (" + ", ".join(_esc(z) for z in tpo["zones"][:3]) + ")")
+        if tpo["trees"]:
+            n = tpo["tree_count"]
+            bits.append(f"{n} individually protected tree{'s' if n != 1 else ''} within c. 50 m ("
+                        + ", ".join(_esc(t) for t in tpo["trees"][:3]) + ")")
+        des_rows.append(("Tree Preservation", "; ".join(bits), "TPO", PURPLE))
+    else:
+        des_rows.append(("Tree Preservation", "No tree preservation order recorded nearby (indicative)", "NONE", OK_GREEN))
+    des_rows.append(("Planning Data Map", link("https://www.planning.data.gov.uk/map/?dataset=article-4-direction-area"
+                                               "&dataset=tree-preservation-zone&dataset=tree",
+                                               "View on the Planning Data map"), "", None))
+    _section(story, "", "Article 4 Directions & Tree Preservation  (Planning Data)", des_rows,
+             note="Article 4 directions remove permitted development rights; works to protected trees need council "
+                  "consent. Not every council has published this data nationally yet, so 'none recorded' is not "
+                  "confirmation — the local authority search (LLC1) is definitive.")
+
+    # Planning history — PlanIt aggregates council planning registers
+    register = link("https://www.gov.uk/search-register-planning-decisions", "gov.uk planning register finder")
+    plan_block = _heading("Planning History  (PlanIt / Local Planning Authority)")
+    if planning is None:
+        plan_block.append(_rows_table([
+            ("Status", "Planning application lookup unavailable — search the council's register", "CHECK", AMBER),
+            ("Planning Authority", la_name, "", None),
+            ("Planning Register", register, "", None),
+        ]))
+        nearby_block = []
+    else:
+        def _plan_rows(apps, with_address):
+            out = []
+            limit = 140 if with_address else 220
+            for a in apps:
+                ref = link(a["url"], _esc(a["ref"])) if a.get("url") else _esc(a["ref"])
+                desc = _esc(a["description"][:limit] + ("…" if len(a["description"]) > limit else ""))
+                if with_address:
+                    desc = f"<font color='#6B7280'>{_esc(a['address'][:70])}</font><br/>{desc}"
+                out.append([Paragraph(_d(a["date"], "%b %Y"), VAL), Paragraph(ref, VAL),
+                            Paragraph(desc, VAL), Paragraph(_esc(a["decision"] or "—"), VAL)])
+            return out
+        sub_style = S("PLS", fontSize=8.5, textColor=INK, fontName="Helvetica-Bold", leading=11)
+        cols = [21*mm, 33*mm, 96*mm, 30*mm]
+        subject = planning["subject"]
+        if subject:
+            plan_block.append(Paragraph(f"Applications at this address ({len(subject)})", sub_style))
+            plan_block.append(Spacer(1, 1.5*mm))
+            plan_block.append(_data_table(["Date", "Reference", "Proposal", "Decision"],
+                                          _plan_rows(subject[:10], False), cols))
+        else:
+            plan_block.append(Paragraph(f"No applications found matching this address within "
+                                        f"{planning['search_m']} m of the postcode centre.", VAL))
+        plan_block.append(Spacer(1, 1.2*mm))
+        plan_block.append(Paragraph(
+            f"From the PlanIt aggregator of council planning registers (planit.org.uk), searched within "
+            f"{planning['search_m']} m of the postcode centre and matched to this address by house number/name and "
+            f"street. Older applications "
+            f"(often pre-2000) and some councils' records may be missing. Planning authority: {_esc(la_name)} — "
+            f"see the {register}.", NOTE))
+        nearby = planning["nearby"]
+        nearby_block = []
+        if nearby:
+            shown = min(len(nearby), 5)
+            nearby_block.append(Spacer(1, 3*mm))
+            nearby_block.append(Paragraph(f"Other applications within {planning['nearby_m']} m "
+                                          f"(latest {shown} of {len(nearby)})", sub_style))
+            nearby_block.append(Spacer(1, 1.5*mm))
+            nearby_block.append(_data_table(["Date", "Reference", "Address / proposal", "Decision"],
+                                            _plan_rows(nearby[:5], True), cols))
+    story.append(CondPageBreak(55*mm))
+    story.extend(plan_block)
+    if nearby_block:
+        # heading plus the first rows stay together; the table may then run onto the next page
+        story.append(CondPageBreak(50*mm))
+        story.extend(nearby_block)
+    story.append(Spacer(1, 5*mm))
 
     # ══ 4. ENVIRONMENT & GROUND CONDITIONS ═════════════════════════════════════
-    _part(story, 4, "Environment & Ground Conditions")
-    _section(story, "", "Flood Risk  (Environment Agency)", [
-        ("Rivers & Sea",  "Check required — see link below", "CHECK", AMBER),
-        ("Surface Water", "Check required — see link below", "CHECK", AMBER),
-        ("Direct Link",   link(f"https://check-long-term-flood-risk.service.gov.uk/postcode?postcode={pc_enc}",
-                               "check-long-term-flood-risk.service.gov.uk"), "", None),
-    ], note="The EA flood risk service requires CAPTCHA verification — follow the link above.")
+    # (the part divider is kept on the same page as the flood table, below)
+    FLOOD_DESC = {"high":     "3.3% (1 in 30) or greater chance of flooding each year",
+                  "medium":   "between 1% (1 in 100) and 3.3% (1 in 30) chance each year",
+                  "low":      "between 0.1% (1 in 1,000) and 1% (1 in 100) chance each year",
+                  "very low": "less than 0.1% (1 in 1,000) chance each year"}
+    def _band_row(label, b, extra=""):
+        if b is None:
+            return (label, "Lookup unavailable — check the EA service (link below)", "CHECK", AMBER)
+        name, col = FLOOD_STYLE[b]
+        return (label, f"<b>{name}</b> — {FLOOD_DESC[b]}{extra}", name.upper(), col)
+    fl_rows = [_band_row("Rivers & Sea", flood.get("rivers_sea"), ", allowing for flood defences"),
+               _band_row("Surface Water", flood.get("surface_water"))]
+    FZ_TEXT = {"1": ("Flood Zone 1 — less than 0.1% (1 in 1,000) annual chance from rivers or the sea",
+                     "ZONE 1", OK_GREEN),
+               "2": ("Flood Zone 2 — 0.1% to 1% annual chance from rivers (0.1% to 0.5% from the sea), "
+                     "ignoring defences", "ZONE 2", AMBER),
+               "3": ("Flood Zone 3 — 1% (1 in 100) or greater annual chance from rivers, or 0.5% (1 in 200) "
+                     "or greater from the sea, ignoring defences", "ZONE 3", RED)}
+    fz = flood.get("flood_zone")
+    fl_rows.append(("Planning Flood Zone", *FZ_TEXT[fz]) if fz else
+                   ("Planning Flood Zone", "Lookup unavailable — check the EA service", "CHECK", AMBER))
+    dry, wet = flood.get("reservoir_dry"), flood.get("reservoir_wet")
+    if dry is None and wet is None:
+        fl_rows.append(("Reservoirs", "Lookup unavailable — check the EA service", "CHECK", AMBER))
+    elif dry or wet:
+        def _names(lst):
+            more = f" and {len(lst) - 3} other{'s' if len(lst) - 3 != 1 else ''}" if len(lst) > 3 else ""
+            return _esc(", ".join(lst[:3])) + more
+        wet_only = sorted(set(wet or []) - set(dry or []))
+        parts = []
+        if dry:
+            parts.append(f"Within the flood extent if {_names(dry)} failed")
+        if wet_only:
+            parts.append(("if a failure coincided with river flooding, also " if dry else
+                          "Within the flood extent only if a reservoir failed while rivers were already in flood: ")
+                         + _names(wet_only))
+        fl_rows.append(("Reservoirs", "; ".join(parts), "IN EXTENT", AMBER))
+    else:
+        fl_rows.append(("Reservoirs", "Outside all reservoir flood extents", "OUTSIDE", OK_GREEN))
+    rec = flood.get("recorded")
+    if rec is None:
+        fl_rows.append(("Recorded Flooding", "Lookup unavailable — check the EA service", "CHECK", AMBER))
+    elif rec:
+        listed = "; ".join(_esc(e["name"]) for e in rec[:4]) + (f"; and {len(rec) - 4} more" if len(rec) > 4 else "")
+        fl_rows.append(("Recorded Flooding",
+                        f"{len(rec)} recorded flood event{'s' if len(rec) != 1 else ''} cover this point: {listed}",
+                        "RECORDED", RED))
+    else:
+        fl_rows.append(("Recorded Flooding", "No recorded flood outline at this location", "NONE", OK_GREEN))
+    fl_rows.append(("Groundwater", "Not assessed — national groundwater flood data is licensed (BGS), not open data",
+                    "", None))
+    fl_rows.append(("EA Flood Service", link(f"https://check-long-term-flood-risk.service.gov.uk/postcode?postcode={pc_enc}",
+                                             "check-long-term-flood-risk.service.gov.uk"), "", None))
+    flood_block = _part_flowables(4, "Environment & Ground Conditions") + _heading("Flood Risk  (Environment Agency)")
+    flood_block.append(_rows_table(fl_rows))
+    flood_block.append(Spacer(1, 1.2*mm))
+    flood_block.append(Paragraph("Environment Agency open data (Risk of Flooding from Rivers and Sea and from Surface Water, Flood "
+                  "Map for Planning, Reservoir Flood Extents, Recorded Flood Outlines) checked at the postcode centre. "
+                  "Flood risk can change within a few metres, so confirm for this address on the EA service. "
+                  "Reservoir extents show a worst-case dam failure, which is extremely unlikely.", NOTE))
+    story.append(KeepTogether(flood_block))
+    story.append(Spacer(1, 5*mm))
 
     _section(story, "", "Radon  (UKHSA)", [
         ("Indicative Status",  radon_desc, radon_badge, colors.HexColor(radon_hex)),
-        ("UKHSA Action Level", "200 Bq/m³ for homes", "", None),
+        ("UKHSA Action Level", "200 Bq/m<super>3</super> for homes", "", None),
         ("Interactive Map",    link("www.ukradon.org/information/ukmaps"), "", None),
     ], note="For a definitive address-level result use the UKHSA paid address search at ukradon.org (£3.90).")
 
     coal_gov_link = link("https://www.gov.uk/government/publications/coal-mining-data-development-high-risk-areas",
                          "gov.uk — coal mining data")
+    mra_map = link("https://datamine-cauk.hub.arcgis.com/", "Mining Remediation Authority map")
     if coal_risk == "high":
-        cm_rows = [("Status", "Within a Coal Mining Development High Risk Area", "HIGH RISK", RED),
-                   ("Source", coal_gov_link, "", None)]
-        cm_note = ("A Coal Mining Report (CON29M) is recommended prior to purchase — instruct via a "
-                   "solicitor or directly with the Mining Remediation Authority (coal.gov.uk).")
+        cm_rows = [("Status", "Within a Coal Mining Development High Risk Area", "HIGH RISK", RED)]
     elif coal_risk == "low":
-        cm_rows = [("Status", "Within a Coal Mining Development Low Risk Area", "LOW RISK", AMBER),
-                   ("Source", coal_gov_link, "", None)]
-        cm_note = "Low risk area — a Coal Mining Report is not routinely required but may still be advisable."
+        cm_rows = [("Status", "Within the coalfield (Development Low Risk Area)", "COALFIELD", AMBER)]
     else:
-        cm_rows = [("Status", "Not within a recorded coal mining development risk area (indicative)", "NOT IN AREA", OK_GREEN),
-                   ("Source", coal_gov_link, "", None)]
-        cm_note = ("Based on Mining Remediation Authority (formerly the Coal Authority) risk area data — "
-                   "confirm via a CON29M search if in doubt.")
+        cm_rows = [("Status", "Outside the recorded coalfield (indicative)", "NOT IN AREA", OK_GREEN)]
+    if mine_entries is None:
+        cm_rows.append(("Mine Entries", "Lookup unavailable — check the Mining Remediation Authority map", "CHECK", AMBER))
+    elif mine_entries["count"] or mine_entries.get("in_zone"):
+        n = mine_entries["count"]
+        txt = (f"{n} recorded mine entr{'y' if n == 1 else 'ies'} (shafts or adits) within c. "
+               f"{mine_entries['radius_m']} m of the postcode centre — nearest c. {mine_entries['nearest_m']} m"
+               if n else "Recorded mine entries nearby")
+        if mine_entries.get("in_zone"):
+            txt += ". The postcode centre falls on a mine entry's zone of influence"
+        cm_rows.append(("Mine Entries", txt, "PRESENT", RED))
+    else:
+        cm_rows.append(("Mine Entries", f"No recorded mine entry within c. {mine_entries['radius_m']} m of the "
+                                        "postcode centre", "NONE", OK_GREEN))
+    cm_rows += [("Source", coal_gov_link, "", None), ("Interactive Map", mra_map, "", None)]
+    if coal_risk or (mine_entries and (mine_entries["count"] or mine_entries.get("in_zone"))):
+        cm_note = ("The coalfield (the coal mining reporting area) is what decides whether a coal mining report is "
+                   "needed on a purchase: a CON29M Coal Mining Report is recommended — instruct via the legal "
+                   "advisers or the Mining Remediation Authority. ")
+    else:
+        cm_note = "Based on Mining Remediation Authority data — confirm via a CON29M search if in doubt. "
+    cm_note += ("Mine entries are read from the MRA's published zone-of-influence map to within c. 10 m and show "
+                "recorded entries only; many older shafts are unrecorded.")
     _section(story, "", "Coal Mining Risk  (Mining Remediation Authority)", cm_rows, note=cm_note)
 
     if soil_texture:
@@ -1543,8 +2164,17 @@ def generate_report(address, postcode, output_path):
                   "Indicator uses the finer 1:50,000 soil texture data above where available. For "
                   "foundation-critical decisions a site-specific trial pit or geotechnical survey is recommended.")
 
-    # ══ 5. SALES HISTORY (last) ════════════════════════════════════════════════
-    _part(story, 5, "Sales History & Local Market")
+    # ══ 5. FORMAL SEARCHES ═════════════════════════════════════════════════════
+    _part(story, 5, "Formal Searches & Legal Enquiries")
+    FS_COL = {"RECOMMENDED": RED, "CONFIRM": AMBER, "STANDARD": NEUTRAL, "NOT TRIGGERED": OK_GREEN}
+    _section(story, "", "Searches Triggered by the Desk Data  (CWH)",
+             [(name, _esc(reason), status, FS_COL.get(status, NEUTRAL)) for name, status, reason in formal_searches],
+             note="Worked out from the data in this report, to inform the Section H enquiries for the legal "
+                  "advisers. Not a substitute for the conveyancer's own search strategy.",
+             col_widths=(44*mm, 106*mm, 30*mm))
+
+    # ══ 6. SALES HISTORY (last) ════════════════════════════════════════════════
+    _part(story, 6, "Sales History & Local Market")
     rm_link_text = postcode.replace(" ", "-").lower()
     sales_block = _heading("Recorded Sales  (HM Land Registry)")
     if sales:
@@ -1643,10 +2273,12 @@ def generate_report(address, postcode, output_path):
     disc = Table([[Paragraph(
         "<b>Disclaimer.</b> This report is indicative only and has been compiled from publicly available data "
         "sources (Gov.uk EPC Register, OpenStreetMap, Ofsted, National Rail, Historic England, Planning Data, "
-        "Environment Agency, UKHSA, Mining Remediation Authority, British Geological Survey, HM Land Registry and "
-        "Rightmove, with market data via the open-source property-shared API). It does not constitute a formal "
-        f"environmental search or a valuation. Data correct as at {today}. Contains HM Land Registry data © Crown "
-        "copyright and database right, licensed under the Open Government Licence v3.0.", DISC)]],
+        "Environment Agency, UKHSA, Mining Remediation Authority, British Geological Survey, HM Land Registry, "
+        "PlanIt and Rightmove, with market data via the open-source property-shared API). It does not constitute a "
+        f"formal environmental search or a valuation. Data correct as at {today}. Contains HM Land Registry data "
+        "© Crown copyright and database right; Environment Agency data © Environment Agency copyright and/or "
+        "database right; Mining Remediation Authority data © Mining Remediation Authority; and Planning Data "
+        "© Crown copyright — all licensed under the Open Government Licence v3.0.", DISC)]],
         colWidths=[W], cornerRadii=[3, 3, 3, 3])
     disc.setStyle(TableStyle([
         ("BACKGROUND",  (0,0),(-1,-1), LABEL_BG),
